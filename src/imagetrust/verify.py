@@ -213,6 +213,8 @@ def parse_reference(configured, request):
     body = _request(request)
     match = REFERENCE.match(body["reference"])
     registry = match.group("registry")
+    if registry not in configured["allowedRegistries"]:
+        return _skip("reference", "registry")
     state = dict(configured)
     state.update(
         {
@@ -242,6 +244,8 @@ def resolve_manifest(parsed, request):
             break
     if chosen is None:
         return _skip("manifest", "unknown")
+    if parsed["digest_ref"] and chosen["digest"] != parsed["digest_ref"]:
+        return _skip("manifest", "digest_ref")
     state = dict(parsed)
     state.update(
         {
@@ -261,7 +265,7 @@ def verify_digest(resolved, request):
     _request(request)
     image = resolved["image"]
     computed = _digest_of(image["manifest"])
-    if not image["digest"].startswith("sha256:"):
+    if computed != image["digest"]:
         return _skip("digest", "digest")
     state = dict(resolved)
     state.update(
@@ -289,7 +293,11 @@ def verify_signature(verified, request):
     image = verified["image"]
     signer = ""
     for signature in image["signatures"]:
-        key = verified["trustedKeys"].get(signature["keyId"], {"material": ""})
+        key = verified["trustedKeys"].get(signature["keyId"])
+        if key is None:
+            continue
+        if signature["subject"] != verified["computed"]:
+            continue
         if signature["value"] != _signature_value(signature["keyId"], signature["subject"], key["material"]):
             continue
         signer = signature["keyId"]
@@ -316,11 +324,20 @@ def verify_layers(signed, request):
     image = signed["image"]
     manifest = image["manifest"]
     config = manifest["config"]
+    config_blob = signed["blobs"].get(config["digest"])
+    if config_blob is None:
+        return _skip("layers", "config")
+    if config_blob["size"] != config["size"]:
+        return _skip("layers", "size")
+    if len(manifest["layers"]) != len(image["diffIds"]):
+        return _skip("layers", "diffids")
     root = []
-    for index, layer in enumerate(manifest["layers"][:1]):
+    for index, layer in enumerate(manifest["layers"]):
         blob = signed["blobs"].get(layer["digest"])
         if blob is None:
             return _skip("layers", "blob")
+        if blob["size"] != layer["size"]:
+            return _skip("layers", "size")
         if blob["diffId"] != image["diffIds"][index]:
             return _skip("layers", "diffids")
         root.append(layer["digest"])
@@ -329,17 +346,16 @@ def verify_layers(signed, request):
         {
             "state": "layered",
             "stage": "layers",
-            "stages": list(STAGES[:5]) + [STAGES[4]],
+            "stages": list(STAGES[:5]),
             "root": hashlib.sha256("|".join(root).encode("ascii")).hexdigest()[:16],
         }
     )
-    state["stages"] = list(STAGES[:5])
     return state
 
 
 def admit_image(layered, now):
     """Admit only a fully layered image and bind the record to a digest."""
-    if layered.get("state") not in ("layered", "signed"):
+    if layered.get("state") != "layered":
         return layered
     stamp = _int(now, 0, 10 ** 9)
     image = layered["image"]
